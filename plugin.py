@@ -81,6 +81,10 @@ class _State:
     (an update replaces the plugin folder; this survives it)."""
 
     STALE_SECONDS = 900
+    # The run lock: held for a whole run (Run All, an after-scan chain, a button's run), not
+    # only while one step writes "running", so nothing else starts between its steps.
+    held = False
+    chain = None  # label of the step a chained run is on ("Run All step 3/8: ..."), else None
 
     def __init__(self):
         plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -97,16 +101,66 @@ class _State:
         except (OSError, ValueError):
             return {}
 
+    @property
+    def lock_path(self):
+        return os.path.join(self.dir, "run.lock")
+
     def write(self, status):
         status["updated"] = time.time()
+        out = status
+        if self.chain:  # a step of a chain ended: the chain still runs
+            out = dict(status, running=True, chain=self.chain)
         tmp = self.status_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(status, f)
+            json.dump(out, f)
         os.replace(tmp, self.status_path)
+        if self.held:
+            self.beat()
+
+    def beat(self):
+        try:
+            os.utime(self.lock_path)
+        except OSError:
+            pass
+
+    def locked(self):
+        """True while some run holds a fresh lock (any worker process)."""
+        try:
+            return time.time() - os.path.getmtime(self.lock_path) < self.STALE_SECONDS
+        except OSError:
+            return False
+
+    def lock(self, owner):
+        """Takes the run lock; False if another run holds it. A lock not touched for
+        STALE_SECONDS (its worker died) is taken over."""
+        for _ in range(2):
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                if self.locked():
+                    return False
+                try:
+                    os.remove(self.lock_path)  # stale
+                except OSError:
+                    pass
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"owner": owner, "pid": os.getpid(), "at": time.time()}, f)
+            self.held = True
+            return True
+        return False
+
+    def unlock(self):
+        if self.held:
+            self.held = False
+            try:
+                os.remove(self.lock_path)
+            except OSError:
+                pass
 
     def busy(self):
         s = self.read()
-        return bool(s.get("running")) and time.time() - s.get("updated", 0) < self.STALE_SECONDS
+        return self.locked() or (bool(s.get("running")) and time.time() - s.get("updated", 0) < self.STALE_SECONDS)
 
     def flag(self, path, on):
         if on:
@@ -116,6 +170,10 @@ class _State:
 
     def has(self, path):
         return os.path.exists(path)
+
+
+class _Stopped(Exception):
+    """Stop was pressed: the chain ends after the step in progress."""
 
 
 def _service_list(value):
@@ -168,12 +226,15 @@ class Plugin:
                    "unify_series": "Unify Series", "revert_unify": "Revert Unify", "fix_images": "Fix Images",
                    "group_categories": "Streaming Categories", "revert_groups": "Revert Streaming Categories",
                    "language_preview": "Language Preview", "language_remove": "Language Filter",
-                   "find_ids": "Find TMDB IDs", "find_ids_sample": "Find TMDB IDs (sample)"}
+                   "find_ids": "Find TMDB IDs", "find_ids_sample": "Find TMDB IDs (sample)",
+                   "run_all": "Run All", "run_all_preview": "Preview All"}
 
     def __init__(self):
         self.state = _State()
 
     # --- dispatch -------------------------------------------------------------
+
+    BUSY = "A run is already in progress. See Status, or Stop Run."
 
     def run(self, action_id, params, context):
         settings = context.get("settings", {}) or {}
@@ -185,41 +246,19 @@ class Plugin:
                 from_event = bool((params or {}).get("event"))
                 if action_id == "rename_run" and from_event:
                     return self._on_m3u_refresh(settings, params)
-                if self.state.busy():
-                    return {"status": "error", "message": "A run is already in progress. See Status, or Stop Run."}
-                has_key = bool((settings.get("tmdb_api_key") or "").strip())
-                if action_id == "fix_images":
-                    return self._fix_images(settings)
-                if action_id == "group_categories":
-                    return self._group_categories(settings)
-                if action_id == "revert_groups":
-                    return self._revert_groups()
-                if action_id == "language_preview":
-                    return self._language_filter(settings)
-                if action_id == "language_remove":
-                    if not settings.get("language_filter"):
-                        return {"status": "error", "message": "Turn on Remove titles in other languages first, and save."}
-                    return self._language_filter(settings, remove=True)
-                if action_id in ("find_ids", "find_ids_sample"):
-                    if not has_key:
-                        return {"status": "error", "message": "Set your TMDB API key in the settings first."}
-                    return self._find_ids(settings, sample=action_id == "find_ids_sample")
-                if action_id == "rename_run" and not has_key:
-                    return {"status": "error", "message": "Set your TMDB API key in the settings first."}
-                if action_id == "rename_run":
-                    tidied = self._tidy_no_id(settings) if settings.get("tidy_no_id") else ""
-                    result = self._rename_run(settings)
-                    return dict(result, message=f"{tidied}\n{result['message']}".strip())
-                if action_id == "tag_duplicates":
-                    dry = bool(settings.get("dry_run", True))
-                    summary = self._describe_tags(self._tag_duplicates(dry), dry)
-                    self._notify(summary, False, title="Clean Titles: duplicates tagged" if not dry else "Clean Titles: duplicate tags (dry run)")
-                    return {"status": "ok", "message": summary}
-                if action_id == "unify_series":
-                    return self._unify_series(settings)
-                if action_id == "revert_unify":
-                    return self._revert_unify()
-                return self._revert_all()
+                if self.state.busy() or not self.state.lock(action_id):
+                    return {"status": "error", "message": self.BUSY}
+                result = None
+                try:
+                    result = self._background(action_id, settings)
+                finally:
+                    # Refreshes that arrived meanwhile are handled now, not at the next refresh.
+                    # A preview changes nothing, so it leaves them for the next real run.
+                    extra = self._drain_pending(settings, release=True,
+                                                run=action_id != "run_all_preview" and not (result or {}).get("stopped"))
+                if extra:
+                    result = dict(result, message=f"{result.get('message', '')}\n{extra}".strip())
+                return result
             if action_id == "status":
                 return {"status": "ok", "message": self._describe(self.state.read())}
             if action_id == "stop_run":
@@ -233,6 +272,50 @@ class Plugin:
             return {"status": "error", "message": f"Unknown action '{action_id}'"}
         finally:
             _release_db_connections()
+
+    def _background(self, action_id, settings):
+        """One background action, run while this run holds the run lock."""
+        has_key = bool((settings.get("tmdb_api_key") or "").strip())
+        if action_id in ("run_all", "run_all_preview"):
+            return self._run_all(settings, preview=action_id == "run_all_preview")
+        if action_id == "fix_images":
+            return self._fix_images(settings)
+        if action_id == "group_categories":
+            return self._group_categories(settings)
+        if action_id == "revert_groups":
+            return self._revert_groups()
+        if action_id == "language_preview":
+            return self._language_filter(settings)
+        if action_id == "language_remove":
+            if not settings.get("language_filter"):
+                return {"status": "error", "message": "Turn on Remove titles in other languages first, and save."}
+            return self._language_filter(settings, remove=True)
+        if action_id in ("find_ids", "find_ids_sample"):
+            if not has_key:
+                return {"status": "error", "message": "Set your TMDB API key in the settings first."}
+            return self._find_ids(settings, sample=action_id == "find_ids_sample")
+        if action_id == "rename_run" and not has_key:
+            return {"status": "error", "message": "Set your TMDB API key in the settings first."}
+        if action_id == "rename_run":
+            tidied = self._tidy_no_id(settings) if settings.get("tidy_no_id") else ""
+            result = self._rename_run(settings)
+            return dict(result, message=f"{tidied}\n{result['message']}".strip())
+        if action_id == "tag_duplicates":
+            dry = bool(settings.get("dry_run", True))
+            summary = self._describe_tags(self._tag_duplicates(dry), dry)
+            self._notify(summary, False, title="Clean Titles: duplicates tagged" if not dry else "Clean Titles: duplicate tags (dry run)")
+            return {"status": "ok", "message": summary}
+        if action_id == "unify_series":
+            return self._unify_series(settings)
+        if action_id == "revert_unify":
+            return self._revert_unify()
+        return self._revert_all()
+
+    def _clear_stop(self):
+        """Clears the stop flag at a step's start or end, except inside a chain: there a Stop
+        pressed between steps must reach the chain, which clears it when it ends."""
+        if not self.state.chain:
+            self.state.flag(self.state.stop_path, False)
 
     def stop(self, context=None):
         """Dispatcharr's lifecycle hook, called when the plugin is disabled (inside
@@ -783,7 +866,7 @@ class Plugin:
             st["account"] = account.name
         if chained:
             st["phase"] = 1
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         self.state.write(st)
         cache = {} if sample else self._id_cache()
         report, fatal = [], None
@@ -884,7 +967,7 @@ class Plugin:
         st["message"] = fatal or ""
         self.state.write(st)
         if not chained:
-            self.state.flag(self.state.stop_path, False)
+            self._clear_stop()
         summary = self._describe(dict(st, running=False))  # this step is done, even when step 2 follows
         log.info("Find IDs finished: %s", summary.replace("\n", " | "))
         if (notify or fatal) and not chained:
@@ -894,7 +977,7 @@ class Plugin:
 
     # --- rename run -------------------------------------------------------------
 
-    def _rename_run(self, settings, account=None, find=True):
+    def _rename_run(self, settings, account=None, find=True, notify=True):
         """find: first finds TMDB IDs for the titles with no ID (step 1), so they are renamed in
         the same run (step 2). One status, one stop flag for both steps."""
         import logging
@@ -921,7 +1004,7 @@ class Plugin:
             if found_ids["status"] == "error" or found_ids.get("stopped"):
                 st = dict(self.state.read(), running=False)  # stopped or failed: no step 2
                 self.state.write(st)
-                self.state.flag(self.state.stop_path, False)
+                self._clear_stop()
                 summary = f"{found_ids['message']}\nRename Run stopped before renaming."
                 log.info("Rename run finished: %s", summary.replace("\n", " | "))
                 self._notify(summary, True)
@@ -951,7 +1034,7 @@ class Plugin:
             st["find_summary"] = (found_ids["message"] if found_ids.get("total")
                                   else "Find TMDB IDs: every title has an ID.")
         else:
-            self.state.flag(self.state.stop_path, False)  # step 1 cleared it; a stop since is kept
+            self._clear_stop()  # step 1 cleared it; a stop since is kept
         self.state.write(st)
         if account is not None:
             st["account"] = account.name
@@ -990,7 +1073,7 @@ class Plugin:
         finally:
             _release_db_connections()
 
-        if not st["stopped"] and recheck:
+        if not st["stopped"] and recheck and not dry:  # a dry run (Preview All) leaves the request
             self.state.flag(self.state.recheck_path, False)
         if not dry and not fatal and not st["stopped"]:
             try:
@@ -1001,10 +1084,11 @@ class Plugin:
         st["finished"] = time.time()
         st["message"] = fatal or ""
         self.state.write(st)
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         summary = self._describe(st)
         log.info("Rename run finished: %s", summary.replace("\n", " | "))
-        self._notify(summary, bool(fatal or st["stopped"]))
+        if notify or fatal:
+            self._notify(summary, bool(fatal or st["stopped"]))
         return {"status": "error" if fatal else "ok", "message": summary}
 
     def _apply(self, model, kind, pk, found, fmt, language, dry, st, transaction, IntegrityError):
@@ -1146,8 +1230,9 @@ class Plugin:
     # titles would only be renamed at the next one), then fixes posters and renames that
     # account's titles. A refresh arriving while a run is busy is queued, not dropped.
 
-    VOD_WAIT_START = 300    # s to wait for the VOD scan to show up
-    VOD_WAIT_MAX = 3600     # s to wait for it to finish
+    VOD_WAIT_START = 300     # s to wait for the VOD scan to show up
+    VOD_WAIT_MAX = 3600      # s to wait for it to finish
+    VOD_WAIT_SEEN_MAX = 14400  # s to wait while the scan is still seen running (a big first scan)
 
     @staticmethod
     def _event_account(params):
@@ -1157,18 +1242,35 @@ class Plugin:
         return M3UAccount.objects.filter(name=name).first() if name else None
 
     @staticmethod
-    def _vod_enabled(account):
-        from apps.m3u.models import M3UAccount
-
+    def _vod_on(account):
         cp = account.custom_properties
         if isinstance(cp, str):
             try:
                 cp = json.loads(cp)
             except ValueError:
                 cp = {}
-        return bool((cp or {}).get("enable_vod")) and account.account_type == M3UAccount.Types.XC
+        return bool((cp or {}).get("enable_vod"))
 
-    def _pending(self, add=None, take=False):
+    @classmethod
+    def _vod_enabled(cls, account):
+        from apps.m3u.models import M3UAccount
+
+        return cls._vod_on(account) and account.account_type == M3UAccount.Types.XC
+
+    def _vod_accounts(self):
+        """(accounts Dispatcharr scans VOD for, names of accounts with VOD on that it never scans:
+        not Xtream type)."""
+        from apps.m3u.models import M3UAccount
+
+        scanned, ignored = [], []
+        for a in M3UAccount.objects.filter(is_active=True).order_by("id"):
+            if self._vod_enabled(a):
+                scanned.append(a)
+            elif self._vod_on(a):
+                ignored.append(a.name)
+        return scanned, ignored
+
+    def _pending(self, add=None, take=False, take_all=False, clear=False):
         """Accounts whose refresh arrived while a run was busy (ids in a small file)."""
         path = os.path.join(self.state.dir, "pending_accounts.json")
         with self._pending_lock:
@@ -1182,6 +1284,8 @@ class Plugin:
             out = ids
             if take:
                 out, ids = ids[:1], ids[1:]
+            elif take_all or clear:
+                out, ids = ids, []
             with open(path + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(ids, f)
             os.replace(path + ".tmp", path)
@@ -1189,19 +1293,79 @@ class Plugin:
 
     _pending_lock = threading.Lock()
 
+    def _take_pending(self):
+        """Queued accounts as (account, since, seen_since), dropping deleted or VOD-off ones."""
+        ids = self._pending(take_all=True)
+        if not ids:
+            return []
+        from apps.m3u.models import M3UAccount
+
+        since = time.time() - 60  # its scan was queued a while ago
+        out = []
+        for a in M3UAccount.objects.filter(pk__in=ids).order_by("id"):
+            if self._vod_enabled(a):
+                out.append((a, since, since - self.state.STALE_SECONDS))  # it may have ended during the last run
+        return out
+
+    def _drain_pending(self, settings, release=False, run=True):
+        """Runs the after-scan steps for accounts queued while this run held the lock, then
+        (release) lets the lock go. A refresh queued just before the release is caught too."""
+        messages, stopped = [], False
+        try:
+            while run and self._pending():
+                if self._stopping():
+                    stopped = True
+                    break
+                result = self._after_scan(settings)
+                messages.append(result["message"])
+                if result.get("stopped"):
+                    stopped = True
+                    break
+        finally:
+            if release:
+                self.state.chain = None
+                self.state.unlock()
+                self._clear_stop()
+        if release and run and not stopped and self._pending() and self.state.lock("after_scan"):
+            messages.append(self._drain_pending(settings, release=True))  # queued during the release
+        return "\n".join(m for m in messages if m)
+
+    SCAN_LOCK = "task_lock_refresh_vod_content_"  # Dispatcharr's own lock, held for a whole scan
+
     def _vod_scan_running(self, account_id):
-        """True/False whether Dispatcharr's VOD scan task for this account is queued or
-        running; None when the task workers didn't answer."""
+        """True/False whether Dispatcharr's VOD scan task for this account (None: any account)
+        is queued or running; None when that can't be told.
+
+        Running: Dispatcharr holds a Redis lock for the whole scan (it is renewed while the scan
+        runs). Queued: the task workers are asked; only the workers that take scans count (the
+        DVR worker always answers fast but never has one; its answer alone said "not running"
+        while a busy scan worker was still mid-scan)."""
         import re
 
+        try:
+            from core.utils import RedisClient
+
+            client = RedisClient.get_client()
+            if client is not None:
+                if account_id is None:
+                    if next(iter(client.scan_iter(self.SCAN_LOCK + "*", count=200)), None) is not None:
+                        return True
+                elif client.exists(f"{self.SCAN_LOCK}{account_id}"):
+                    return True
+        except Exception:  # noqa: BLE001 - the workers are asked below
+            pass
         try:
             from dispatcharr.celery import app
 
             insp = app.control.inspect(timeout=3)
+            queues = insp.active_queues() or {}
+            nodes = {n for n, qs in queues.items() if any((q or {}).get("name") == "celery" for q in qs or [])}
+            if not nodes:
+                return None
             answered = False
             for getter in (insp.active, insp.reserved, insp.scheduled):
-                res = getter()
-                if res is None:
+                res = {n: v for n, v in (getter() or {}).items() if n in nodes}
+                if not res:
                     continue
                 answered = True
                 for tasks in res.values():
@@ -1209,7 +1373,7 @@ class Plugin:
                         req = t.get("request", t) if isinstance(t, dict) else {}
                         if not str(req.get("name", "")).endswith("refresh_vod_content"):
                             continue
-                        if re.findall(r"\d+", str(req.get("args")))[:1] == [str(account_id)]:
+                        if account_id is None or re.findall(r"\d+", str(req.get("args")))[:1] == [str(account_id)]:
                             return True
             return False if answered else None
         except Exception:  # noqa: BLE001
@@ -1219,14 +1383,16 @@ class Plugin:
         from apps.vod.models import M3UMovieRelation, M3USeriesRelation
 
         st = {"running": True, "action": "waiting", "account": account.name, "started": time.time(), "stopped": False}
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         seen = False
         scanned_after = _aware(seen_since or since)
-        while time.time() - since < self.VOD_WAIT_MAX:
+        # A scan seen running is waited for longer (a new account's first scan can take
+        # hours); one never seen is given up on after VOD_WAIT_START anyway.
+        while time.time() - since < (self.VOD_WAIT_SEEN_MAX if seen else self.VOD_WAIT_MAX):
             if self.state.has(self.state.stop_path):
                 st.update(running=False, stopped=True, finished=time.time())
                 self.state.write(st)
-                self.state.flag(self.state.stop_path, False)
+                self._clear_stop()
                 return False
             self.state.write(st)  # keeps the run "busy" (and Status informative) while waiting
             running = self._vod_scan_running(account.id)
@@ -1247,57 +1413,345 @@ class Plugin:
                          "already finished" if touched else "not seen (workers didn't report it)")
                 return True
             time.sleep(10)
-        log.warning("VOD scan of %s still running after %d s; renaming now.", account.name, self.VOD_WAIT_MAX)
+        log.warning("VOD scan of %s still running after %d s; renaming now.", account.name, int(time.time() - since))
         return True
 
     def _on_m3u_refresh(self, settings, params):
-        import logging
-
-        log = logging.getLogger(LOGGER_NAME)
         account = self._event_account(params)
         if account is None:
             return {"status": "ok", "message": "Refreshed M3U account not found; nothing renamed."}
         if not self._vod_enabled(account):
             return {"status": "ok", "message": f"{account.name}: Enable VOD Scanning is off; nothing renamed."}
-        if self.state.busy():
+        if self.state.busy() or not self.state.lock("after_scan"):
+            # The run holding the lock handles it when it ends (it drains the queue).
             self._pending(add=account.id)
             return {"status": "ok", "message": f"{account.name}: a run is in progress; queued for after it."}
-        since = time.time()
-        seen_since = None
-        messages = []
-        while account is not None:
-            if not self._wait_for_vod_scan(account, since, log, seen_since):
-                self._pending(add=account.id)  # stopped (e.g. plugin reloaded): do it next time
-                messages.append(f"{account.name}: stopped while waiting for its VOD scan; queued for the next refresh.")
-                break
-            has_key = bool((settings.get("tmdb_api_key") or "").strip())
-            found_ids = None
-            if has_key:
-                # first: the scan put these titles back without their IDs (cached matches: no
-                # lookups), so sorting, the language filter and renaming see them
-                found_ids = self._find_ids(settings, account=account, notify=False)
-                messages.append(found_ids["message"])
-            if settings.get("tidy_no_id"):  # before sorting, so joined titles sort by their ID
-                messages.append(self._tidy_no_id(settings))
-            messages.append(self._group_categories(settings, notify=False)["message"])
-            if settings.get("language_filter"):  # before renaming, so removed titles aren't renamed first
-                messages.append(self._language_filter(settings, remove=True, notify=False)["message"])
-            else:
-                self._clear_language_skips()  # off: removed titles come back from the next scan on
-            messages.append(self._fix_images(settings, notify=False, account=account)["message"])
-            if has_key and found_ids.get("stopped"):
-                messages.append(f"{account.name}: stopped while finding TMDB IDs; not renamed.")
-            elif has_key:  # the IDs were found above, before the other steps
-                messages.append(self._rename_run(settings, account=account, find=False)["message"])
-            nxt = self._pending(take=True)
-            account = None
-            if nxt:
-                from apps.m3u.models import M3UAccount
+        result = None
+        try:
+            result = self._after_scan(settings, account)
+        finally:
+            extra = self._drain_pending(settings, release=True, run=not (result or {}).get("stopped"))
+        if extra:
+            result = dict(result, message=f"{result['message']}\n{extra}")
+        return result
 
-                account = M3UAccount.objects.filter(pk=nxt[0]).first()
-                since = time.time() - 60  # its scan was queued a while ago
-                seen_since = since - self.state.STALE_SECONDS  # and may have ended during the last run
-        return {"status": "ok", "message": "\n".join(messages) or "Nothing to do."}
+    ACCOUNTS_SEEN = "accounts_seen.json"
+
+    def _accounts_seen(self, add=None):
+        """{account id: time of its first full run}. Made on first use from the accounts there
+        are then, so only accounts added later count as new."""
+        path = os.path.join(self.state.dir, self.ACCOUNTS_SEEN)
+        try:
+            with open(path, encoding="utf-8") as f:
+                seen = json.load(f)
+        except (OSError, ValueError):
+            seen = None
+        if seen is None:
+            seen = {str(a.id): time.time() for a in self._vod_accounts()[0]}
+            add = add or []
+        if add is not None:
+            for a in add:
+                seen.setdefault(str(a), time.time())
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(seen, f)
+            os.replace(path + ".tmp", path)
+        return seen
+
+    def _stopping(self):
+        return self.state.has(self.state.stop_path)
+
+    def _after_scan(self, settings, account=None):
+        """The steps after VOD scans. Accounts queued meanwhile join in: each account's IDs are
+        found as its scan ends, the global steps (tidy, categories, language) run ONCE after the
+        last one, then each account's posters and renames. Stop ends the whole chain."""
+        log = logging.getLogger(LOGGER_NAME)
+        has_key = bool((settings.get("tmdb_api_key") or "").strip())
+        queue = [(account, time.time(), None)] if account is not None else []
+        messages, stopped = [], False
+        seen = self._accounts_seen()
+        self._clear_stop()
+        try:
+            while True:
+                queue.extend(q for q in self._take_pending() if all(q[0].id != x[0].id for x in queue))
+                if not queue:
+                    break
+                done = []  # (account, find result)
+                while queue and not stopped:
+                    acc, since, seen_since = queue.pop(0)
+                    self.state.chain = f"After scan: waiting for the VOD scan of {acc.name}"
+                    if not self._wait_for_vod_scan(acc, since, log, seen_since):
+                        stopped = True
+                        for a in [acc] + [q[0] for q in queue] + [d[0] for d in done]:
+                            self._pending(add=a.id)  # stopped (e.g. plugin reloaded): done next time
+                        messages.append(f"{acc.name}: stopped while waiting for its VOD scan; queued for the next refresh.")
+                        break
+                    found = None
+                    if has_key:
+                        # first: the scan put these titles back without their IDs (cached matches:
+                        # no lookups), so sorting, the language filter and renaming see them
+                        self.state.chain = f"After scan of {acc.name}: find TMDB IDs"
+                        found = self._step(log, "Find TMDB IDs", self._find_ids, settings, account=acc, notify=False)
+                        messages.append(found["message"])
+                    done.append((acc, found))
+                    if not queue:
+                        queue.extend(q for q in self._take_pending()
+                                     if all(q[0].id != x[0].id for x in done))
+                if stopped or not done:
+                    break
+                names = ", ".join(a.name for a, _f in done)
+
+                def shared(label, fn):
+                    nonlocal stopped
+                    if stopped or self._stopping():
+                        stopped = True
+                        return
+                    self.state.chain = f"After scan of {names}: {label}"
+                    messages.append(self._step(log, label, lambda _s: fn(), settings)["message"])
+
+                # Order: language filter first (removed titles aren't renamed), then each account's
+                # posters and renames, then the joins by name (tidy), which need the titles with an
+                # ID to carry their clean names already, then sorting (joined titles sort by ID).
+                if settings.get("language_filter"):
+                    shared("Language filter", lambda: self._language_filter(settings, remove=True, notify=False))
+                else:
+                    self._clear_language_skips()  # off: removed titles come back from the next scan on
+                for acc, found in done:
+                    if stopped or self._stopping():
+                        stopped = True
+                        messages.append(f"{acc.name}: stopped; posters and renames wait for its next refresh.")
+                        continue
+                    self.state.chain = f"After scan of {acc.name}: images"
+                    messages.append(self._step(log, "Fix images", self._fix_images, settings, notify=False,
+                                               account=acc)["message"])
+                    if self._stopping():
+                        stopped = True
+                        messages.append(f"{acc.name}: stopped; not renamed.")
+                        continue
+                    if has_key and (found.get("stopped") or found.get("status") == "error"):
+                        messages.append(f"{acc.name}: stopped while finding TMDB IDs; not renamed.")
+                    elif has_key:  # the IDs were found above, before the other steps
+                        self.state.chain = f"After scan of {acc.name}: rename"
+                        messages.append(self._step(log, "Rename", self._rename_run, settings, account=acc,
+                                                   find=False)["message"])
+                if settings.get("tidy_no_id"):
+                    shared("Tidy no-ID titles", lambda: {"message": self._tidy_no_id(settings)})
+                shared("Streaming categories", lambda: self._group_categories(settings, notify=False))
+                new = [acc for acc, _f in done if str(acc.id) not in seen]
+                if new and not stopped:
+                    messages.extend(self._first_run(settings, new, log))
+                    seen = self._accounts_seen(add=[a.id for a in new])
+                if stopped:
+                    break
+        finally:
+            self.state.chain = None
+        return {"status": "ok", "message": "\n".join(m for m in messages if m) or "Nothing to do.", "stopped": stopped}
+
+    def _first_run(self, settings, accounts, log):
+        """A new account's first scan is done (the usual steps ran): also fold legacy series
+        copies and report its provider categories the category map doesn't know."""
+        names = ", ".join(a.name for a in accounts)
+        out = []
+        self.state.chain = f"New account {names}: unify and category report"
+        if self._legacy_series():
+            out.append(self._step(log, "Unify Series", self._unify_series, settings, notify=False)["message"])
+        report = self._step(log, "Unmapped categories", lambda _s: self._unmapped_categories(_s, accounts=accounts),
+                            settings)["message"]
+        out.append(report)
+        self._notify(f"First full run done for {names}.\n{report}", False,
+                     title="Clean Titles: new account: first full run done")
+        return out
+
+    @staticmethod
+    def _legacy_series(default=False):
+        """Any series row with the legacy NULL language (what Unify Series folds)?"""
+        try:
+            from apps.vod.models import Series
+
+            return Series.objects.filter(language__isnull=True).exists()
+        except Exception:  # noqa: BLE001 - unknown: let the step itself try (and report)
+            return default
+
+    def _step(self, log, label, fn, settings, *args, **kwargs):
+        """Runs one step of a chain; a failing step is reported and the chain goes on."""
+        try:
+            result = fn(settings, *args, **kwargs)
+            return result if isinstance(result, dict) else {"status": "ok", "message": str(result or "")}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s failed: %s", label, self._safe_error(exc))
+            return {"status": "error", "message": f"{label} failed: {self._safe_error(exc)}", "failed": True}
+
+    # --- run all ----------------------------------------------------------------------
+    # One run of every job, on all accounts, for the titles not done yet (each step skips
+    # what it already did). Preview All is the same chain with Dry run forced on.
+
+    RUN_ALL_REPORT = "run_all_report.txt"
+    UNMAPPED_REPORT = "unmapped_categories.txt"
+    RUN_ALL_SCAN_WAIT = 300  # s to wait for running VOD scans before refusing
+    # Renames come before the joins by name (tidy), which match titles by their clean names.
+    RUN_ALL_STEPS = ("Find TMDB IDs", "Language filter", "Fix images", "Rename + tag duplicates",
+                     "Tidy no-ID titles", "Unify Series", "Streaming categories", "Unmapped categories")
+
+    def _wait_for_scans(self, label):
+        """True once no VOD scan is queued or running (or the workers don't answer); False
+        after RUN_ALL_SCAN_WAIT, or on Stop."""
+        start = time.time()
+        while self._vod_scan_running(None):
+            if self._stopping() or time.time() - start > self.RUN_ALL_SCAN_WAIT:
+                return False
+            self.state.write({"running": True, "action": "run_all", "label": label, "started": start,
+                              "summary": f"{label}: waiting for running VOD scans to finish."})
+            time.sleep(10)
+        return True
+
+    def _run_all(self, settings, preview=False):
+        log = logging.getLogger(LOGGER_NAME)
+        label = "Preview All" if preview else "Run All"
+        settings = dict(settings, dry_run=True) if preview else dict(settings)
+        dry = bool(settings.get("dry_run", True))
+        key = (settings.get("tmdb_api_key") or "").strip()
+        started = time.time()
+        self._clear_stop()  # a stale flag from before; from here on Stop ends the chain
+        self.state.chain = f"{label}: checking"
+        try:
+            if not self._wait_for_scans(label):
+                stopped = self._stopping()
+                msg = (f"{label} stopped." if stopped else
+                       f"{label} not started: a VOD scan is still running after {self.RUN_ALL_SCAN_WAIT // 60} min."
+                       " Try again when it is done.")
+                self.state.chain = None
+                self.state.write({"running": False, "action": "run_all", "label": label, "started": started,
+                                  "finished": time.time(), "stopped": stopped, "summary": msg})
+                return {"status": "error", "message": msg, "stopped": stopped}
+            scanned, ignored = self._vod_accounts()
+            head = [f"{label}{' (dry run: nothing is changed)' if dry else ''}:"
+                    f" {len(scanned)} VOD accounts ({', '.join(a.name for a in scanned) or 'none'})."]
+            if ignored:
+                head.append(f"VOD scanning is on but Dispatcharr never scans VOD for (not Xtream): {', '.join(ignored)}.")
+            if not key:
+                head.append("No TMDB API key: IDs, renames and TMDB lookups are skipped.")
+            if not preview:
+                self._pending(clear=True)  # every account is covered by this run
+            steps, find = [], None
+            total = len(self.RUN_ALL_STEPS)
+
+            def step(n, run, skip=None):
+                name = self.RUN_ALL_STEPS[n - 1]
+                if skip:
+                    steps.append((n, name, f"skipped: {skip}", False))
+                    return None
+                if self._stopping():
+                    raise _Stopped()
+                self.state.chain = f"{label} step {n}/{total}: {name}"
+                result = self._step(log, name, lambda _s: run(), settings)
+                steps.append((n, name, result.get("message", ""), bool(result.get("failed"))))
+                if result.get("stopped") or self._stopping():
+                    raise _Stopped()
+                return result
+
+            stopped = False
+            try:
+                find = step(1, lambda: self._find_ids(settings, notify=False), None if key else "no TMDB API key")
+                remove = bool(settings.get("language_filter")) and not preview
+                if not settings.get("language_filter") and not preview:
+                    self._clear_language_skips()  # off: as after a scan, removed titles may come back
+                step(2, lambda: self._language_filter(settings, remove=remove, notify=False))
+                step(3, lambda: self._fix_images(settings, notify=False))
+                find_failed = find is not None and (find.get("failed") or find.get("status") == "error")
+                step(4, lambda: self._rename_run(settings, find=False, notify=False),
+                     "no TMDB API key" if not key else ("finding IDs failed" if find_failed else None))
+                step(5, lambda: {"message": self._tidy_no_id(settings)},
+                     None if settings.get("tidy_no_id") else "Tidy titles with no ID is off")
+                step(6, lambda: self._unify_series(settings, notify=False),
+                     None if self._legacy_series(default=True) else "no legacy series to fold")
+                step(7, lambda: self._group_categories(settings, notify=False))
+                step(8, lambda: self._unmapped_categories(settings))
+            except _Stopped:
+                stopped = True
+            if not stopped and not preview:
+                self._accounts_seen(add=[a.id for a in scanned])
+        finally:
+            self.state.chain = None
+        lines = list(head)
+        for n, name, msg, failed in steps:
+            lines.append(f"{n}/{total} {name}{' FAILED' if failed else ''}: {msg}")
+        if stopped:
+            lines.append(f"Stopped after step {steps[-1][0] if steps else 0}; the rest was not run.")
+        took = int(time.time() - started)
+        lines.append(f"{label} {'stopped' if stopped else 'finished'} in {took // 60} min {took % 60} s.")
+        full = "\n".join(lines)
+        if key:
+            full = full.replace(key, "***")
+        path = os.path.join(self.state.dir, self.RUN_ALL_REPORT)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(full + "\n")
+        os.replace(path + ".tmp", path)
+        # Status and the notice: each step's own lines without its example lists.
+        short = "\n".join(x for x in full.splitlines() if not x.startswith("  ") and x.strip() != "Examples:")
+        short += f"\nFull report: {path}"
+        self.state.write({"running": False, "action": "run_all", "label": label, "dry_run": dry, "started": started,
+                          "finished": time.time(), "stopped": stopped, "summary": short,
+                          "failed_steps": [name for _n, name, _m, failed in steps if failed]})
+        log.info("%s finished: %s", label, short.replace("\n", " | "))
+        self._notify(short, stopped or any(f for *_x, f in steps),
+                     title=f"Clean Titles: {label.lower()} {'stopped' if stopped else 'done'}")
+        return {"status": "ok", "message": short, "stopped": stopped}
+
+    def _unmapped_categories(self, settings, accounts=None):
+        """Provider categories the category map doesn't know (they fall to the catch-all and are
+        sorted by TMDB only; kids categories lose kids sorting), by account, with their titles.
+        Read-only. accounts: only these accounts' categories."""
+        from collections import Counter
+
+        from apps.vod import models as vm
+
+        rules, _errors = self._parse_groups(self._category_map())
+        data = self._groups_data()
+        fallback = lambda k: (settings.get(k) if settings.get(k) is not None else self._default(k) or "").strip()  # noqa: E731
+        saved = settings.get("platform_order")
+        order = _service_list(self._default("platform_order") if saved is None else saved)
+        keep = {fallback("unmatched_group") or self._default("unmatched_group"), fallback("theaters_group"),
+                fallback("rent_buy_group"), *order}
+        ours = {i for ctype in ("movie", "series") for i in (data["created"].get(ctype) or {}).values()}
+        ids = [a.id for a in accounts] if accounts else None
+        rows = []
+        try:
+            for ctype, rel_name, _fk in self._GROUP_TYPES:
+                Rel = getattr(vm, rel_name)
+                cats = {c.id: c.name for c in vm.VODCategory.objects.filter(category_type=ctype).exclude(id__in=ours)
+                        if c.name not in keep and self._group_of(c.name, rules[ctype]) is None}
+                if not cats:
+                    continue
+                # Each account's titles in such a category: those still in it, and those the
+                # categories step moved out of it (their provider category is kept for the revert).
+                titles = Counter()
+                scope = Rel.objects.all() if ids is None else Rel.objects.filter(m3u_account_id__in=ids)
+                for acct, cid in scope.filter(category_id__in=list(cats)).values_list("m3u_account__name", "category_id"):
+                    titles[(acct, cid)] += 1
+                moved = {int(r): v for r, v in (data["orig"].get(ctype) or {}).items() if v in cats}
+                rids = list(moved)
+                for i in range(0, len(rids), 5000):
+                    for rid, acct, cur in scope.filter(id__in=rids[i:i + 5000]).values_list(
+                            "id", "m3u_account__name", "category_id"):
+                        if cur != moved[rid]:  # else already counted above
+                            titles[(acct, moved[rid])] += 1
+                rows.extend((acct or "?", ctype, cats[cid], n) for (acct, cid), n in titles.items() if n)
+        finally:
+            _release_db_connections()
+        rows.sort()
+        path = os.path.join(self.state.dir, self.UNMAPPED_REPORT)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.writelines(f"{a}\t{c}\t{n}\t{t}\n" for a, c, n, t in rows)
+        os.replace(path + ".tmp", path)
+        if not rows:
+            return {"status": "ok", "message": "Every provider category with titles is in the category map."}
+        per = Counter(a for a, *_r in rows)
+        top = sorted(rows, key=lambda r: -r[3])[:8]
+        msg = (f"{len(rows)} provider categories are not in the category map ({sum(r[3] for r in rows)} titles); they"
+               f" are sorted by TMDB only (kids categories lose kids sorting). By account: "
+               + ", ".join(f"{a} {n}" for a, n in sorted(per.items()))
+               + ". Biggest: " + "; ".join(f"{n} ({c}, {t})" for _a, c, n, t in top)
+               + f". Full list: {path}")
+        return {"status": "ok", "message": msg, "unmapped": len(rows)}
 
     # --- images ---------------------------------------------------------------------
     # Some providers point posters at their own image server; when that server is down
@@ -1434,7 +1888,7 @@ class Plugin:
             return ("imdb", row.imdb_id)
         return ("name", row.name, row.year)
 
-    def _unify_series(self, settings):
+    def _unify_series(self, settings, notify=True):
         import logging
 
         from django.core.serializers.json import DjangoJSONEncoder
@@ -1452,7 +1906,7 @@ class Plugin:
         st = {"running": True, "action": "unify_series", "dry_run": dry, "started": time.time(),
               "total": len(groups), "processed": 0, "folded": 0, "converted": 0, "absorbed": 0,
               "failed": 0, "stopped": False, "samples": [], "failed_samples": []}
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         self.state.write(st)
         fields = [f.attname for f in Series._meta.concrete_fields]
         try:
@@ -1514,7 +1968,8 @@ class Plugin:
                     self.state.write(st)
         finally:
             _release_db_connections()
-        return self._finish(st, log, "Unify", "Clean Titles: series unified" if not dry else "Clean Titles: unify (dry run)")
+        return self._finish(st, log, "Unify", "Clean Titles: series unified" if not dry else "Clean Titles: unify (dry run)",
+                            notify=notify)
 
     def _revert_unify(self):
         import logging
@@ -1527,7 +1982,7 @@ class Plugin:
         rows = list(Series.objects.filter(**{f"custom_properties__{MARK}__has_key": self.UNIFY}).values_list("id", flat=True))
         st = {"running": True, "action": "revert_unify", "started": time.time(), "total": len(rows), "processed": 0,
               "reverted": 0, "restored": 0, "gone": 0, "failed": 0, "stopped": False}
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         self.state.write(st)
         try:
             for pk in rows:
@@ -1576,15 +2031,16 @@ class Plugin:
             _release_db_connections()
         return self._finish(st, log, "Revert unify", "Clean Titles: unify reverted")
 
-    def _finish(self, st, log, label, title):
+    def _finish(self, st, log, label, title, notify=True):
         st["running"] = False
         st["finished"] = time.time()
         self.state.write(st)
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         summary = self._describe(st)
         log.info("%s finished: %s", label, summary.replace("\n", " | "))
-        self._notify(summary, st.get("stopped") or st.get("failed"), title=title)
-        return {"status": "ok", "message": summary}
+        if notify:
+            self._notify(summary, st.get("stopped") or st.get("failed"), title=title)
+        return {"status": "ok", "message": summary, "stopped": bool(st.get("stopped"))}
 
     # --- streaming categories ------------------------------------------------------------
     # Providers spread one service over many categories ("NETFLIX MOVIES", "|EN| NETFLIX",
@@ -2165,7 +2621,7 @@ class Plugin:
             st.update(running=False, finished=time.time(), off=True)
             self.state.write(st)
             return {"status": "ok", "message": self._describe(st)}
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         self.state.write(st)
         holder = M3UAccount.objects.filter(locked=True, account_type="STD").order_by("id").first()
         data = self._groups_data()
@@ -2434,6 +2890,19 @@ class Plugin:
             titles.update(Rel.objects.filter(id__in=rids[i:i + 5000]).values_list(fk, flat=True))
         return titles
 
+    @staticmethod
+    def _english_titles(rel_name, fk, pks):
+        """Of these title ids, those a provider names with an English tag (_english_tagged)."""
+        from apps.vod import models as vm
+
+        Rel = getattr(vm, rel_name)
+        out = set()
+        for i in range(0, len(pks), 2000):
+            for pk, cp in Rel.objects.filter(**{f"{fk}__in": pks[i:i + 2000]}).values_list(fk, "custom_properties"):
+                if pk not in out and isinstance(cp, dict) and _english_tagged((cp.get("basic_data") or {}).get("name")):
+                    out.add(pk)
+        return out
+
     def _language_filter(self, settings, remove=False, notify=True):
         """Reports (or with remove, deletes) titles not in the Title language."""
         import logging
@@ -2448,7 +2917,7 @@ class Plugin:
         dry = bool(settings.get("dry_run", True))
         st = {"running": True, "action": "language_filter", "remove": remove, "dry_run": dry, "language": lang,
               "started": time.time(), "types": {}, "looked_up": 0, "to_look_up": 0, "errors": 0, "stopped": False}
-        self.state.flag(self.state.stop_path, False)
+        self._clear_stop()
         self.state.write(st)
         try:
             rows = {}
@@ -2465,11 +2934,15 @@ class Plugin:
                     anime_ids = self._anime_titles(ctype, rel_name, fk) if keep_anime else set()
                     tally = Counter()
                     gone[ctype] = []
-                    for pk, t, name, year in rows[ctype]:
-                        info = infos.get((ctype, t))
-                        verdict = self._language_verdict(info, lang, keep_anime)
+                    verdicts = [(pk, t, name, year, infos.get((ctype, t))) for pk, t, name, year in rows[ctype]]
+                    verdicts = [(*v, self._language_verdict(v[4], lang, keep_anime)) for v in verdicts]
+                    doubtful = [v[0] for v in verdicts if v[5] == "remove"]
+                    tagged = self._english_titles(rel_name, fk, doubtful) if lang == "en" and doubtful else set()
+                    for pk, t, name, year, info, verdict in verdicts:
                         if verdict == "remove" and pk in anime_ids:
                             verdict = "anime"
+                        if verdict == "remove" and (pk in tagged or (lang == "en" and _english_tagged(name))):
+                            verdict = "tagged"  # the provider calls it English: kept
                         tally[verdict] += 1
                         if verdict == "remove":
                             gone[ctype].append(pk)
@@ -2477,7 +2950,7 @@ class Plugin:
                             report.append((ctype, info[0], name or "", year or ""))
                     total = model.objects.count()
                     st["types"][ctype] = {"total": total, "matched": tally["remove"], "anime": tally["anime"],
-                                          "unknown": tally["unknown"]}
+                                          "unknown": tally["unknown"], "tagged": tally["tagged"]}
                     if total and tally["remove"] > total * self.LANG_MAX_SHARE:
                         st["refused"] = (f"Nothing removed: {tally['remove']} of {total} {ctype} titles is more than "
                                          f"{self.LANG_MAX_SHARE:.0%}. Check Title language.")
@@ -2646,8 +3119,17 @@ class Plugin:
 
     # --- reporting ----------------------------------------------------------------
 
+    @classmethod
+    def _describe(cls, st):
+        if not st:
+            return "No run yet."
+        if st.get("action") == "run_all":
+            return st.get("summary") or f"{st.get('label', 'Run All')} {'running' if st.get('running') else 'finished'}."
+        text = cls._describe_step(st)
+        return f"{st['chain']}\n{text}" if st.get("chain") and st.get("running") else text
+
     @staticmethod
-    def _describe(st):
+    def _describe_step(st):
         if not st:
             return "No run yet."
         state = "running" if st.get("running") else ("stopped" if st.get("stopped") else "finished")
@@ -2693,7 +3175,8 @@ class Plugin:
                 t = (st.get("types") or {}).get(ctype)
                 if t:
                     lines.append(f"{label}: {t['matched']} of {t['total']} {'removed' if st.get('done') else 'would be removed'},"
-                                 f" {t['anime']} kept as anime, {t['unknown']} kept with no language on TMDB.")
+                                 f" {t['anime']} kept as anime, {t.get('tagged', 0)} kept as tagged English by the provider,"
+                                 f" {t['unknown']} kept with no language on TMDB.")
             lines.append(f"{st.get('looked_up', 0)}/{st.get('to_look_up', 0)} looked up on TMDB"
                          f"{', ' + str(st['errors']) + ' lookups failed (those titles are kept)' if st.get('errors') else ''}.")
             if st.get("languages"):
@@ -2851,6 +3334,26 @@ def _language_rule(settings):
     return [lang, bool(settings.get("keep_anime", Plugin._default("keep_anime")))]
 
 
+# A title the provider itself labels English stays, whatever TMDB says: a name starting with
+# an English tag ("EN - ", "EN| ", "[EN] ", "EN:") or carrying a bracket tag naming English
+# audio ("(ENG - ITA)", "(ENG DUB)"), but not English subtitles ("(FRENCH ENG-SUB)").
+# Upper case only and whole tokens, so words like "En Title" or "Open" never match.
+_EN = r"(?:EN|ENG|ENGLISH)"
+_EN_PREFIX = re.compile(r"^\s*[\[\(|]?\s*" + _EN + r"\s*(?:[\]\)|]\s*[-–:|]?|[-–:|])")
+_EN_GROUP = re.compile(r"[\(\[]([^\(\)\[\]]{1,40})[\)\]]")
+_EN_TOKEN = re.compile(r"(?<![A-Za-z])" + _EN + r"(?![A-Za-z])")
+_EN_AUDIO = re.compile(r"(?<![A-Za-z])" + _EN + r"[\s\-]*(?:DUB|DUBBED|AUDIO|DUAL)(?![A-Za-z])", re.I)
+_SUB = re.compile(r"SUB", re.I)
+
+
+def _english_tagged(name):
+    """True when a provider name labels the title English (see above)."""
+    name = name or ""
+    if _EN_PREFIX.match(name):
+        return True
+    return any(_EN_TOKEN.search(g) and (not _SUB.search(g) or _EN_AUDIO.search(g)) for g in _EN_GROUP.findall(name))
+
+
 def _language_skips():
     """{"rule": [...], "movie": {"account:stream": [name, at]}, "series": {...}}, cached by mtime."""
     path = os.path.join(_data_dir(), LANG_SKIP)
@@ -2889,12 +3392,13 @@ def _prepare_batch(ctype, account, batch):
     max_length = model._meta.get_field("name").max_length
     skips = _language_skips() if settings.get("language_filter") else {}
     gone = (skips.get(ctype) or {}) if skips.get("rule") == _language_rule(settings) else {}
+    gone_en = bool(gone) and skips["rule"][0] == "en"  # provider-tagged English streams come back
     kept, names = [], {}
     for data in batch:
         sid = str(data.get(item_id))
         name = _provider_name(data.get("name"), max_length)
         entry = gone.get(f"{account.id}:{sid}")
-        if entry and entry[0] == name:
+        if entry and entry[0] == name and not (gone_en and _english_tagged(name)):
             continue  # removed by the language filter: not added back
         kept.append(data)
         names[sid] = name

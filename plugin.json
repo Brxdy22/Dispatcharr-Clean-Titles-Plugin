@@ -1,24 +1,38 @@
 {
   "name": "Clean Titles",
-  "version": "2.3.3",
-  "description": "Renames VOD movies and series in the catalogue to their official titles, looked up by each title's TMDB ID. Removes provider prefixes and tags like 'EN - ... (US)'. Keeps each original name so every rename can be reverted. Can also replace the providers' many categories with the streaming services you select (Netflix, Disney+, Tubi...). Dry run by default. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+  "version": "2.4",
+  "manifest_version": 1,
+  "capabilities": [
+    "outbound_network",
+    "background_tasks"
+  ],
+  "description": "Renames VOD movies and series to their official TMDB titles and can sort them into the streaming services you pick. Every rename can be reverted. This product uses the TMDB API but is not endorsed or certified by TMDB.",
   "author": "Brxdy22",
   "license": "MIT",
   "repo_url": "https://github.com/Brxdy22/Dispatcharr-Clean-Titles-Plugin",
   "fields": [
     {
+      "id": "section_titles",
+      "type": "section",
+      "label": "Titles",
+      "collapsed": false
+    },
+    {
       "id": "tmdb_api_key",
       "label": "TMDB API key",
       "type": "string",
       "default": "",
-      "help_text": "Free key from themoviedb.org (Settings > API). Either the short 'API Key' or the long 'API Read Access Token' works."
+      "help_text": "Free key from themoviedb.org (Settings > API). API Key or Read Access Token.",
+      "section": "section_titles",
+      "input_type": "password"
     },
     {
       "id": "dry_run",
-      "label": "Dry run (look up, but rename nothing)",
+      "label": "Dry run",
       "type": "boolean",
       "default": true,
-      "help_text": "ON: looks titles up and reports what it would rename, writes nothing. OFF: renames."
+      "help_text": "Only report what would change. Turn off to rename.",
+      "section": "section_titles"
     },
     {
       "id": "scope",
@@ -38,7 +52,8 @@
           "value": "series",
           "label": "Series only"
         }
-      ]
+      ],
+      "section": "section_titles"
     },
     {
       "id": "name_format",
@@ -48,28 +63,22 @@
       "options": [
         {
           "value": "title",
-          "label": "Title  (e.g. Movie Title)"
+          "label": "Title"
         },
         {
           "value": "title_year",
-          "label": "Title (Year)  (e.g. Movie Title (2025))"
+          "label": "Title (Year)"
         }
       ],
-      "help_text": "Dispatcharr shows the year separately, so plain Title is usually best."
-    },
-    {
-      "id": "tidy_no_id",
-      "label": "Clean titles with no TMDB ID",
-      "type": "boolean",
-      "default": false,
-      "help_text": "After each VOD scan, joins these titles to a matching title that has an ID, looks them up on TMDB by exact name and year, or removes the provider prefix. A joined or cleaned title keeps its ID through later scans while the provider keeps its name."
+      "help_text": "Dispatcharr shows the year separately, so Title is usually best.",
+      "section": "section_titles"
     },
     {
       "id": "language",
       "label": "Title language",
       "type": "select",
       "default": "en-US",
-      "help_text": "Language TMDB gives the title in.",
+      "help_text": "Language TMDB gives titles in.",
       "options": [
         {
           "value": "en-US",
@@ -211,65 +220,29 @@
           "value": "zh-TW",
           "label": "Chinese (Traditional) (zh-TW)"
         }
-      ]
+      ],
+      "section": "section_titles"
     },
     {
-      "id": "language_filter",
-      "label": "Remove titles in other languages",
+      "id": "tidy_no_id",
+      "label": "Clean titles with no TMDB ID",
       "type": "boolean",
       "default": false,
-      "help_text": "Deletes titles whose original and spoken languages on TMDB don't include the Title language, after each VOD scan. Dispatcharr can't hide titles, so later scans skip the removed streams instead of adding them back. Titles TMDB has no language for are kept. Use Preview Language Filter first. Turning this off and refreshing the account brings them back."
+      "help_text": "After each VOD scan, join or clean titles that have no TMDB ID.",
+      "section": "section_titles"
     },
     {
-      "id": "keep_anime",
-      "label": "Keep anime in other languages",
-      "type": "boolean",
-      "default": true,
-      "help_text": "Keeps Japanese animation, anything listed on Crunchyroll, and anything in a provider's anime category, because TMDB can't see dubs."
-    },
-    {
-      "id": "requests_per_second",
-      "label": "Max TMDB lookups per second",
-      "type": "number",
-      "default": 20,
-      "min": 1,
-      "help_text": "TMDB allows about 40-50 per second. 20 renames ~30,000 titles in under half an hour."
-    },
-    {
-      "id": "platform_order",
-      "label": "Select Streaming Services to Use + Priority",
-      "type": "multiselect",
-      "default": [
-        "Netflix",
-        "Disney+",
-        "Prime Video",
-        "HBO Max",
-        "Hulu",
-        "Apple TV+",
-        "Paramount+",
-        "Peacock",
-        "Discovery+",
-        "Starz",
-        "AMC+",
-        "MGM+"
-      ],
-      "help_text": "These become your VOD categories, replacing the providers' own, most important first: a title on several goes to the first one here, paid or free. Kids titles go to a service's Kids category. Titles on none of them go to the category set below. Leave this empty to stop sorting. The list shows services in your Streaming region, most popular first. Drag a service to change its priority, and type to search the list. Starz, AMC+ and MGM+ are last resorts: they only win when none of the others streams the title, even for their own originals. After changing the region, Save and press Reload Plugin at the top of this page to update this list.",
-      "options": [],
-      "placeholder": "Choose services"
-    },
-    {
-      "id": "drag_and_search",
-      "type": "boolean",
-      "label": "Drag and search in the service list",
-      "default": true,
-      "help_text": "Adds dragging and search to the field above, by adding a small script to Dispatcharr's page. Turn this off to use the plain list, where priority is the order you pick services. Refresh the page after changing this."
+      "id": "section_categories",
+      "type": "section",
+      "label": "Streaming categories",
+      "collapsed": false
     },
     {
       "id": "platform_region",
       "label": "Streaming region",
       "type": "select",
       "default": "US",
-      "help_text": "Country whose streaming services count.",
+      "help_text": "Country whose services are listed. After a change, Save, then Reload Plugin.",
       "options": [
         {
           "value": "US",
@@ -447,59 +420,124 @@
           "value": "IL",
           "label": "Israel (IL)"
         }
-      ]
+      ],
+      "section": "section_categories"
+    },
+    {
+      "id": "platform_order",
+      "label": "Select Streaming Services to Use + Priority",
+      "type": "multiselect",
+      "default": [
+        "Netflix",
+        "Disney+",
+        "Prime Video",
+        "HBO Max",
+        "Hulu",
+        "Apple TV+",
+        "Paramount+",
+        "Peacock",
+        "Discovery+",
+        "Starz",
+        "AMC+",
+        "MGM+"
+      ],
+      "help_text": "Your VOD categories, top priority first. Drag to reorder. Empty: no sorting.",
+      "options": [],
+      "placeholder": "Choose services",
+      "section": "section_categories"
+    },
+    {
+      "id": "unmatched_group",
+      "label": "Titles on no selected service go to",
+      "type": "string",
+      "default": "Uncategorized",
+      "help_text": "Empty: Uncategorized.",
+      "section": "section_categories"
     },
     {
       "id": "theaters_group",
       "label": "Movies in theaters go to",
       "type": "string",
       "default": "In Theaters",
-      "help_text": "Movies on none of your selected services that TMDB lists as now playing in cinemas (in the streaming region) go to this category. Empty: off."
+      "help_text": "Movies now in cinemas and on no selected service. Empty: off.",
+      "section": "section_categories"
     },
     {
       "id": "rent_buy_group",
       "label": "Titles only for rent or sale go to",
       "type": "string",
       "default": "Rent/Buy",
-      "help_text": "Titles TMDB lists only for rent or purchase, with no subscription or free service at all, go to this category. Empty: off."
+      "help_text": "Titles only for rent or sale. Empty: off.",
+      "section": "section_categories"
     },
     {
-      "id": "unmatched_group",
-      "label": "Titles on none of these services go to",
-      "type": "string",
-      "default": "Uncategorized",
-      "help_text": "Titles on none of your selected services (or not on TMDB) go to this category. Empty: Uncategorized."
+      "id": "section_language",
+      "type": "section",
+      "label": "Language filter",
+      "collapsed": false
+    },
+    {
+      "id": "language_filter",
+      "label": "Remove titles in other languages",
+      "type": "boolean",
+      "default": false,
+      "help_text": "Deletes titles not in the Title language after each VOD scan. Preview first.",
+      "section": "section_language"
+    },
+    {
+      "id": "keep_anime",
+      "label": "Keep anime in other languages",
+      "type": "boolean",
+      "default": true,
+      "help_text": "TMDB can't see dubs, so anime stays.",
+      "section": "section_language"
+    },
+    {
+      "id": "section_advanced",
+      "type": "section",
+      "label": "Advanced",
+      "collapsed": true
+    },
+    {
+      "id": "drag_and_search",
+      "type": "boolean",
+      "label": "Drag and search in the service list",
+      "default": true,
+      "help_text": "Adds drag and search to the service list. Refresh the page after a change.",
+      "section": "section_advanced"
+    },
+    {
+      "id": "requests_per_second",
+      "label": "Max TMDB lookups per second",
+      "type": "number",
+      "default": 20,
+      "min": 1,
+      "help_text": "TMDB allows about 40-50.",
+      "section": "section_advanced"
     }
   ],
   "actions": [
     {
-      "id": "rename_run",
-      "label": "Rename Run",
-      "description": "Starts one background run in two steps: first it finds TMDB IDs for movies/series with no TMDB or IMDb ID (all accounts; searches are cached, so it picks up where it stopped), then it renames every title with a TMDB ID that hasn't been renamed yet, the newly found ones included. With Dry run on, only reports and saves no IDs. Stop Run stops both steps. Also runs after each M3U refresh, but only for accounts with Enable VOD Scanning on: it waits for that account's VOD scan to finish, finds IDs again for that account's titles (scans drop them; cached, so almost no lookups), fixes posters and renames that account's new titles. Follow it with Status.",
-      "button_label": "Run",
+      "id": "run_all",
+      "label": "Run All",
+      "description": "Runs every job once on all accounts, for titles not done yet. Honors Dry run.",
+      "button_label": "Run All",
       "button_variant": "filled",
       "button_color": "green",
-      "events": [
-        "m3u_refresh"
-      ],
-      "async": true
+      "async": true,
+      "confirm": {
+        "required": true,
+        "title": "Run every job now?",
+        "message": "Runs every job for titles not done yet, on all accounts. If Remove titles in other languages is on, titles in other languages are DELETED (like after a VOD scan). Dry run only reports."
+      }
     },
     {
-      "id": "find_ids",
-      "label": "Find TMDB IDs for no-ID titles",
-      "description": "Searches TMDB for every movie/series with no TMDB or IMDb ID (all accounts) by its cleaned name, and saves the ID when exactly one title has that name (and year, when known; a name with no year must match exactly). The name stays. Rename Run already does this as its first step; use this only to find IDs without renaming. Honors Dry run. Runs in the background, can be stopped and picks up where it stopped. Follow it with Status.",
-      "button_label": "Find IDs",
-      "button_variant": "filled",
+      "id": "run_all_preview",
+      "label": "Preview All",
+      "description": "Run All as a dry run: reports what it would do, changes nothing.",
+      "button_label": "Preview",
+      "button_variant": "light",
       "button_color": "green",
-      "async": true
-    },
-    {
-      "id": "find_ids_sample",
-      "label": "Find TMDB IDs: sample",
-      "description": "Searches 200 random titles with no ID (half movies, half series) and reports the hit rate and every match for review (id_sample.txt in the plugin's data folder). Writes nothing to the catalogue.",
-      "button_label": "Sample",
-      "button_variant": "outline",
-      "button_color": "blue",
       "async": true
     },
     {
@@ -507,7 +545,7 @@
       "label": "Status",
       "description": "Progress of the current run, or the result of the last one.",
       "button_label": "Status",
-      "button_variant": "outline",
+      "button_variant": "light",
       "button_color": "blue"
     },
     {
@@ -515,23 +553,53 @@
       "label": "Stop Run",
       "description": "Stops the current run after the title in progress.",
       "button_label": "Stop",
-      "button_variant": "outline",
+      "button_variant": "light",
       "button_color": "orange"
+    },
+    {
+      "id": "rename_run",
+      "label": "Rename Run",
+      "description": "First finds TMDB IDs, then renames new titles. Also runs after each M3U refresh.",
+      "button_label": "Rename",
+      "button_variant": "filled",
+      "button_color": "blue",
+      "events": [
+        "m3u_refresh"
+      ],
+      "async": true
+    },
+    {
+      "id": "group_categories",
+      "label": "Apply Streaming Categories",
+      "description": "Moves titles into your streaming service categories.",
+      "button_label": "Apply",
+      "button_variant": "filled",
+      "button_color": "blue",
+      "async": true
+    },
+    {
+      "id": "fix_images",
+      "label": "Fix Images",
+      "description": "Swaps broken or missing posters for TMDB posters.",
+      "button_label": "Fix",
+      "button_variant": "filled",
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "tag_duplicates",
       "label": "Tag Duplicates",
-      "description": "Titles that exist twice (same TMDB ID, split by provider category) get a short provider tag so you can tell them apart, e.g. 'Movie Title [EN]' / 'Movie Title [NF]'. 4K is left out of the tag ('4K-D+' -> 'D+') unless both '4K-D+' and 'D+' exist. Runs automatically at the end of every real Rename Run. Honors Dry run.",
+      "description": "Tags titles that exist twice with their provider, e.g. [NF].",
       "button_label": "Tag",
-      "button_variant": "outline",
+      "button_variant": "filled",
       "button_color": "blue",
       "async": true
     },
     {
       "id": "unify_series",
       "label": "Unify Series",
-      "description": "Shows each series once: folds the copies Dispatcharr keeps apart (older shows carry a legacy empty language, so a second provider's copy of the same show becomes a separate entry) into one show with every provider behind it. Playback follows M3U account priority, and Dispatcharr's player lets you pick the provider. New episodes and new providers join automatically afterwards. With Dry run on, only reports. Undo with Revert Unify.",
-      "button_label": "Unify Series",
+      "description": "Folds copies of the same show from different providers into one.",
+      "button_label": "Unify",
       "button_variant": "filled",
       "button_color": "blue",
       "async": true,
@@ -542,36 +610,36 @@
       }
     },
     {
-      "id": "fix_images",
-      "label": "Fix Images",
-      "description": "Finds titles whose poster points at an image server that isn't answering (or that have no poster) and gives them the TMDB poster instead. Only the poster changes. Also runs after each M3U refresh of an account with Enable VOD Scanning on, because a refresh points them back at the provider's image. With Dry run on, only reports.",
-      "button_label": "Fix Images",
-      "button_variant": "filled",
-      "button_color": "teal",
+      "id": "find_ids",
+      "label": "Find TMDB IDs",
+      "description": "Finds TMDB IDs for titles with none, without renaming.",
+      "button_label": "Find",
+      "button_variant": "light",
+      "button_color": "blue",
       "async": true
     },
     {
-      "id": "group_categories",
-      "label": "Apply Streaming Categories",
-      "description": "Moves titles from the providers' categories into your selected streaming services, for both providers. Only the category a title is listed under changes, never its streams. Also runs after each VOD scan, because a scan puts titles back in the provider's categories. The first run looks up every title's streaming service on TMDB (a few minutes); later runs only look up new titles. With Dry run on, only reports. Undo with Revert Streaming Categories.",
-      "button_label": "Apply",
-      "button_variant": "filled",
-      "button_color": "grape",
+      "id": "find_ids_sample",
+      "label": "Find TMDB IDs: Sample",
+      "description": "Tries 200 random no-ID titles and reports the matches. Saves nothing.",
+      "button_label": "Sample",
+      "button_variant": "light",
+      "button_color": "blue",
       "async": true
     },
     {
       "id": "language_preview",
       "label": "Preview Language Filter",
-      "description": "Lists the titles the language filter would remove, and never deletes anything. The first run looks up every title on TMDB (several minutes). The full list is saved as language_report.txt in the plugin's data folder.",
+      "description": "Lists what the language filter would remove. Deletes nothing.",
       "button_label": "Preview",
-      "button_variant": "outline",
+      "button_variant": "light",
       "button_color": "blue",
       "async": true
     },
     {
       "id": "language_remove",
       "label": "Remove Other Languages",
-      "description": "Deletes the titles the preview lists, right now. Needs Remove titles in other languages on, and honors Dry run. Refuses if more than 40% of the movies or series would go.",
+      "description": "Deletes the titles the preview lists. Needs the language filter on.",
       "button_label": "Remove",
       "button_variant": "filled",
       "button_color": "red",
@@ -585,16 +653,16 @@
     {
       "id": "recheck_all",
       "label": "Re-check Renamed Titles",
-      "description": "Makes the next Rename Run look up already-renamed titles again too (for example after changing the name format or language).",
+      "description": "Makes the next Rename Run look up renamed titles again.",
       "button_label": "Re-check",
-      "button_variant": "outline",
+      "button_variant": "light",
       "button_color": "blue"
     },
     {
       "id": "revert_unify",
       "label": "Revert Unify",
-      "description": "Splits every series combined by Unify Series back into its separate copies. Renames stay. Runs in the background.",
-      "button_label": "Revert Unify",
+      "description": "Splits unified series back into one entry per provider.",
+      "button_label": "Revert",
       "button_variant": "outline",
       "button_color": "orange",
       "async": true,
@@ -607,7 +675,7 @@
     {
       "id": "revert_groups",
       "label": "Revert Streaming Categories",
-      "description": "Puts every title back in its provider's own category and removes the shared categories. To keep it that way, also empty the streaming services list (otherwise the next VOD scan sorts them again).",
+      "description": "Puts titles back in their provider categories.",
       "button_label": "Revert",
       "button_variant": "outline",
       "button_color": "orange",
@@ -621,7 +689,7 @@
     {
       "id": "revert_all",
       "label": "Revert All Renames",
-      "description": "Puts every renamed title back to the provider's original name. Runs in the background.",
+      "description": "Gives every renamed title its original provider name back.",
       "button_label": "Revert",
       "button_variant": "outline",
       "button_color": "red",

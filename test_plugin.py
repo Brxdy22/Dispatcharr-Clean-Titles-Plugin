@@ -366,6 +366,34 @@ class Language(unittest.TestCase):
                 run.assert_called_once_with({"language_filter": True, "dry_run": False})
 
 
+class EnglishTag(unittest.TestCase):
+    def test_provider_english_labels_match(self):
+        for name in ("EN - Movie Title (2026) (FR)", "EN| Movie Title", "EN|Title", "EN: Title", "[EN] Title",
+                     "|EN| Title", "EN-TOP - Title", "Movie Title (ENG - ITA) (2026)", "Title (ENG DUB MULTI SUB)",
+                     "Title (DUAL ENG-FR)", "Title [ENG/FR]", "EN - Movie Title (2015) (FRENCH ENG-SUB)"):
+            self.assertTrue(p._english_tagged(name), name)
+
+    def test_no_false_hits(self):
+        for name in ("En Title (2020)", "Open Title", "Seven Title", "ENDLESS TITLE", "Engine Title", "Golden Title - EN", "NF - Title (2024)",
+                     "Title (FRENCH ENG-SUB)", "Title [EN Subs]", "Title (HINDI-SUB-ENG)", "Title (FR)", "", None,
+                     "Movie Title [MULTI-SUB]", "ENGLAND - Title", "Title (Eng)"):
+            self.assertFalse(p._english_tagged(name), name)
+
+    def test_tagged_stream_is_not_skipped_by_the_scan(self):
+        skips = {"rule": ["en", True], "movie": {"1:5": ["EN - Foreign Film", 0], "1:6": ["NF - Foreign Film", 0]}, "series": {}}
+        rel_model = mock.Mock()
+        rel_model.objects.filter.return_value.select_related.return_value = []
+        vm = types.SimpleNamespace(Movie=mock.Mock(_meta=mock.Mock(get_field=lambda n: mock.Mock(max_length=255))),
+                                   M3UMovieRelation=rel_model)
+        apps = types.SimpleNamespace(vod=types.SimpleNamespace(models=vm))
+        batch = [{"stream_id": 5, "name": "EN - Foreign Film"}, {"stream_id": 6, "name": "NF - Foreign Film"}]
+        with mock.patch.dict("sys.modules", {"apps": apps, "apps.vod": apps.vod, "apps.vod.models": vm}), \
+                mock.patch.object(p, "_plugin_config", return_value=(True, {"language_filter": True, "language": "en-US"})), \
+                mock.patch.object(p, "_language_skips", return_value=skips):
+            kept = p._prepare_batch("movie", types.SimpleNamespace(id=1), batch)
+        self.assertEqual([d["stream_id"] for d in kept], [5])
+
+
 class OrderSetting(unittest.TestCase):
     def test_default_order_is_unchanged(self):
         field = next(f for f in p._MANIFEST["fields"] if f["id"] == "platform_order")
@@ -603,6 +631,8 @@ class FindIds(unittest.TestCase):
         plugin = p.Plugin()
         plugin.state = mock.Mock()
         plugin.state.busy.return_value = False
+        plugin.state.has.return_value = False
+        plugin.state.chain = None
         plugin.state.dir = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, plugin.state.dir, True)
         order = []
@@ -621,14 +651,18 @@ class FindIds(unittest.TestCase):
         with mock.patch.object(plugin, "_event_account", return_value=account), \
                 mock.patch.object(plugin, "_vod_enabled", return_value=True), \
                 mock.patch.object(plugin, "_wait_for_vod_scan", return_value=True), \
-                mock.patch.object(plugin, "_pending", return_value=[]):
+                mock.patch.object(plugin, "_pending", return_value=[]), \
+                mock.patch.object(plugin, "_vod_accounts", return_value=([account], [])):
             result = plugin._on_m3u_refresh(settings, {})
         return order, result
 
     def test_after_a_scan_ids_are_always_found_first_and_renamed_last(self):
         order, _r = self.refresh({"tmdb_api_key": "k", "tidy_no_id": True})
-        self.assertEqual(order[:2], ["_find_ids", "_tidy_no_id"])
-        self.assertEqual(order[-1], ("_rename_run", False))  # IDs already found: not searched twice
+        self.assertEqual(order[0], "_find_ids")
+        self.assertIn(("_rename_run", False), order)  # IDs already found: not searched twice
+        # joins by name need the clean names of the titles with an ID: renames first
+        self.assertLess(order.index(("_rename_run", False)), order.index("_tidy_no_id"))
+        self.assertLess(order.index("_tidy_no_id"), order.index("_group_categories"))
         order, _r = self.refresh({"tidy_no_id": True})  # no key: no TMDB at all
         self.assertNotIn("_find_ids", order)
         self.assertNotIn(("_rename_run", False), order)
@@ -858,3 +892,464 @@ class StableIds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def account(i, name=None):
+    a = mock.Mock(id=i)
+    a.name = name or f"Account {i}"
+    return a
+
+
+class RunAll(unittest.TestCase):
+    """2.4: Run All / Preview All, the run lock, coalesced after-scan chains, new accounts."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.plugin = p.Plugin()
+        self.plugin.state = temp_state(folder.name)
+        self.calls = []
+        self.accounts = [account(1), account(2)]
+
+    def fake_steps(self, fail=(), stop_in=None):
+        plugin, calls = self.plugin, self.calls
+
+        def make(name, result=None):
+            def step(settings, *a, **k):
+                calls.append((name, bool(settings.get("dry_run")), k.get("remove"), k.get("account")))
+                if name in fail:
+                    raise RuntimeError("https://api.themoviedb.org/3?api_key=SECRETKEY")
+                if name == stop_in:
+                    plugin.state.flag(plugin.state.stop_path, True)
+                return {"status": "ok", "message": f"{name} done"} if result is None else result
+            return step
+
+        plugin._find_ids = make("find")
+        plugin._tidy_no_id = lambda s: calls.append(("tidy", bool(s.get("dry_run")), None, None)) or "tidy done"
+        plugin._unify_series = make("unify")
+        plugin._group_categories = make("categories")
+        plugin._language_filter = make("language")
+        plugin._fix_images = make("images")
+        plugin._rename_run = make("rename")
+        plugin._unmapped_categories = make("unmapped")
+        plugin._notify = mock.Mock()
+        plugin._clear_language_skips = mock.Mock()
+
+    def run_all(self, settings, preview=False, legacy=False, ignored=(), action=None):
+        settings = dict({"tmdb_api_key": "SECRETKEY", "dry_run": False}, **settings)
+        with mock.patch.object(self.plugin, "_wait_for_scans", return_value=True), \
+                mock.patch.object(self.plugin, "_vod_accounts", return_value=(self.accounts, list(ignored))), \
+                mock.patch.object(self.plugin, "_legacy_series", return_value=legacy), \
+                mock.patch.object(self.plugin, "_take_pending", return_value=[]):
+            if action:
+                return self.plugin.run(action, {}, {"settings": settings})
+            return self.plugin._run_all(settings, preview=preview)
+
+    def names(self):
+        return [c[0] for c in self.calls]
+
+    def test_steps_run_in_order_and_unify_only_with_legacy_rows(self):
+        self.fake_steps()
+        result = self.run_all({"tidy_no_id": True})
+        self.assertEqual(self.names(), ["find", "language", "images", "rename", "tidy", "categories", "unmapped"])
+        self.assertIn("6/8 Unify Series: skipped", result["message"])
+        self.calls.clear()
+        self.run_all({}, legacy=True)
+        self.assertEqual(self.names(), ["find", "language", "images", "rename", "unify", "categories", "unmapped"])
+        self.assertEqual(self.plugin._notify.call_count, 2)  # one notice per run, not per step
+
+    def test_language_step_removes_only_with_the_filter_on(self):
+        self.fake_steps()
+        self.run_all({"language_filter": True})
+        self.assertEqual([c[2] for c in self.calls if c[0] == "language"], [True])
+        self.plugin._clear_language_skips.assert_not_called()
+        self.calls.clear()
+        self.run_all({"language_filter": False})
+        self.assertEqual([c[2] for c in self.calls if c[0] == "language"], [False])
+        self.plugin._clear_language_skips.assert_called_once()  # off: as after a scan
+
+    def test_preview_forces_dry_run_everywhere_and_keeps_queues(self):
+        self.fake_steps()
+        self.plugin._pending(add=7)
+        result = self.run_all({"language_filter": True, "tidy_no_id": True}, preview=True, legacy=True)
+        self.assertTrue(all(c[1] for c in self.calls))
+        self.assertEqual([c[2] for c in self.calls if c[0] == "language"], [False])  # preview only
+        self.plugin._clear_language_skips.assert_not_called()
+        self.assertEqual(self.plugin._pending(), [7])  # left for the next real run
+        self.assertFalse(os.path.exists(os.path.join(self.plugin.state.dir, p.Plugin.ACCOUNTS_SEEN)))
+        self.assertIn("Preview All (dry run", result["message"])
+        with open(os.path.join(self.plugin.state.dir, p.Plugin.RUN_ALL_REPORT), encoding="utf-8") as f:
+            self.assertIn("8/8 Unmapped categories", f.read())
+
+    def test_real_run_clears_the_queue_and_records_accounts(self):
+        self.fake_steps()
+        self.plugin._pending(add=7)
+        self.run_all({})
+        self.assertEqual(self.plugin._pending(), [])
+        with open(os.path.join(self.plugin.state.dir, p.Plugin.ACCOUNTS_SEEN), encoding="utf-8") as f:
+            self.assertEqual(set(json.load(f)), {"1", "2"})
+
+    def test_a_failing_step_is_reported_and_later_steps_run(self):
+        self.fake_steps(fail=("language",))
+        result = self.run_all({})
+        self.assertEqual(self.names()[-4:], ["images", "rename", "categories", "unmapped"])
+        self.assertIn("2/8 Language filter FAILED", result["message"])
+        self.assertNotIn("SECRETKEY", result["message"])
+        self.assertNotIn("SECRETKEY", json.dumps(self.plugin.state.read()))
+
+    def test_finding_ids_failing_skips_only_the_rename(self):
+        self.fake_steps(fail=("find",))
+        result = self.run_all({})
+        self.assertNotIn("rename", self.names())
+        self.assertIn("images", self.names())
+        self.assertIn("unmapped", self.names())
+        self.assertIn("4/8 Rename + tag duplicates: skipped: finding IDs failed", result["message"])
+
+    def test_no_key_skips_tmdb_steps(self):
+        self.fake_steps()
+        result = self.run_all({"tmdb_api_key": ""})
+        self.assertEqual(self.names(), ["language", "images", "categories", "unmapped"])
+        self.assertIn("No TMDB API key", result["message"])
+
+    def test_stop_between_steps_ends_the_chain(self):
+        self.fake_steps(stop_in="images")
+        result = self.run_all({})
+        self.assertEqual(self.names(), ["find", "language", "images"])
+        self.assertTrue(result["stopped"])
+        self.assertIn("Stopped after step 3", result["message"])
+        st = self.plugin.state.read()
+        self.assertEqual((st["action"], st["running"], st["stopped"]), ("run_all", False, True))
+
+    def test_a_step_inside_a_chain_keeps_the_stop_flag(self):
+        state = self.plugin.state
+        state.flag(state.stop_path, True)
+        state.chain = "Run All step 2/8: x"
+        self.plugin._clear_stop()
+        self.assertTrue(state.has(state.stop_path))
+        state.chain = None
+        self.plugin._clear_stop()
+        self.assertFalse(state.has(state.stop_path))
+
+    def test_status_shows_the_step_and_stays_running_between_steps(self):
+        state = self.plugin.state
+        state.chain = "Run All step 4/8: Streaming categories"
+        st = {"running": False, "action": "fix_images", "dry_run": False}
+        state.write(st)
+        self.assertFalse(st["running"])  # the step's own record is untouched
+        saved = state.read()
+        self.assertTrue(saved["running"])
+        self.assertTrue(self.plugin._describe(saved).startswith("Run All step 4/8: Streaming categories\n"))
+        state.chain = None
+
+    def test_non_xtream_vod_accounts_are_listed(self):
+        self.fake_steps()
+        result = self.run_all({}, ignored=["Plain M3U"])
+        self.assertIn("never scans VOD for (not Xtream): Plain M3U", result["message"])
+
+    def test_button_takes_the_lock_and_lets_it_go(self):
+        self.fake_steps()
+        with mock.patch.dict("sys.modules", fake_django()):
+            result = self.run_all({}, action="run_all")
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(os.path.exists(self.plugin.state.lock_path))
+        self.assertFalse(self.plugin.state.busy())
+
+    def test_a_button_is_refused_while_a_chain_holds_the_lock(self):
+        other = temp_state(self.plugin.state.dir)
+        self.assertTrue(other.lock("after_scan"))
+        self.fake_steps()
+        with mock.patch.dict("sys.modules", fake_django()):
+            result = self.run_all({}, action="run_all")
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(self.calls, [])
+        self.assertTrue(other.locked())
+
+    def test_a_stale_lock_is_taken_over(self):
+        other = temp_state(self.plugin.state.dir)
+        self.assertTrue(other.lock("x"))
+        self.assertFalse(self.plugin.state.lock("y"))
+        old = time.time() - p._State.STALE_SECONDS - 5
+        os.utime(other.lock_path, (old, old))
+        self.assertTrue(self.plugin.state.lock("y"))
+        self.plugin.state.unlock()
+
+    def test_an_event_during_a_run_is_queued_not_started(self):
+        other = temp_state(self.plugin.state.dir)
+        other.lock("run_all")
+        acc = account(5)
+        with mock.patch.object(self.plugin, "_event_account", return_value=acc), \
+                mock.patch.object(self.plugin, "_vod_enabled", return_value=True), \
+                mock.patch.object(self.plugin, "_after_scan") as after:
+            result = self.plugin._on_m3u_refresh({}, {})
+        after.assert_not_called()
+        self.assertIn("queued", result["message"])
+        self.assertEqual(self.plugin._pending(), [5])
+
+    def test_a_manual_run_drains_the_queue_at_its_end(self):
+        self.fake_steps()
+        self.plugin._pending(add=3)
+        seen = []
+
+        def after(settings, acc=None):
+            seen.append(self.plugin._pending(take_all=True))
+            return {"status": "ok", "message": "after scan done"}
+
+        with mock.patch.dict("sys.modules", fake_django()), \
+                mock.patch.object(self.plugin, "_after_scan", side_effect=after):
+            result = self.plugin.run("fix_images", {}, {"settings": {"dry_run": False}})
+        self.assertEqual(seen, [[3]])
+        self.assertIn("after scan done", result["message"])
+        self.assertFalse(self.plugin.state.locked())
+
+    def test_queued_ids_of_deleted_or_vod_off_accounts_are_dropped(self):
+        self.plugin._pending(add=1)
+        self.plugin._pending(add=2)
+        self.plugin._pending(add=9)  # deleted
+        accounts = {1: account(1), 2: account(2)}
+        model = mock.Mock()
+        model.objects.filter.side_effect = lambda pk__in: mock.Mock(
+            order_by=lambda _f: [accounts[i] for i in pk__in if i in accounts])
+        m3u = mock.Mock(M3UAccount=model)
+        with mock.patch.dict("sys.modules", {"apps": mock.Mock(), "apps.m3u": mock.Mock(models=m3u), "apps.m3u.models": m3u}), \
+                mock.patch.object(self.plugin, "_vod_enabled", side_effect=lambda a: a.id == 1):
+            taken = self.plugin._take_pending()
+        self.assertEqual([t[0].id for t in taken], [1])
+        self.assertEqual(self.plugin._pending(), [])
+
+    def after_scan(self, first, pending, settings=None, seen=None, steps_fail=()):
+        """_after_scan with fake steps; pending: accounts that turn up queued while it waits."""
+        self.fake_steps(fail=steps_fail)
+        queue = list(pending)
+        if seen is not None:
+            with open(os.path.join(self.plugin.state.dir, p.Plugin.ACCOUNTS_SEEN), "w", encoding="utf-8") as f:
+                json.dump({str(i): 1 for i in seen}, f)
+
+        def take():
+            out = [(a, 0, 0) for a in queue]
+            queue.clear()
+            return out
+
+        settings = dict({"tmdb_api_key": "k", "dry_run": False, "tidy_no_id": True, "language_filter": True}, **(settings or {}))
+        with mock.patch.object(self.plugin, "_wait_for_vod_scan", return_value=True), \
+                mock.patch.object(self.plugin, "_take_pending", side_effect=take), \
+                mock.patch.object(self.plugin, "_legacy_series", return_value=False), \
+                mock.patch.object(self.plugin, "_vod_accounts", return_value=([first, *pending], [])):
+            return self.plugin._after_scan(settings, first)
+
+    def test_several_accounts_share_one_pass_of_the_global_steps(self):
+        accs = [account(1), account(2), account(3)]
+        self.after_scan(accs[0], accs[1:])
+        names = self.names()
+        self.assertEqual(names.count("categories"), 1)
+        self.assertEqual(names.count("tidy"), 1)
+        self.assertEqual(names.count("language"), 1)
+        self.assertEqual(names[:3], ["find", "find", "find"])  # each account's IDs as its scan ends
+        per = [(c[0], c[3].id) for c in self.calls if c[0] in ("images", "rename")]
+        self.assertEqual(per, [("images", 1), ("rename", 1), ("images", 2), ("rename", 2), ("images", 3), ("rename", 3)])
+        self.assertLess(names.index("language"), names.index("rename"))
+        # every account's renames are done before titles with no ID are joined by name
+        self.assertGreater(names.index("tidy"), max(i for i, n in enumerate(names) if n == "rename"))
+        self.assertEqual(names[-1], "categories")
+        self.assertIsNone(self.plugin.state.chain)
+
+    def test_a_find_failure_after_a_scan_skips_only_that_rename(self):
+        result = self.after_scan(account(1), [], steps_fail=("find",))
+        self.assertNotIn("rename", self.names())
+        self.assertIn("images", self.names())
+        self.assertIn("not renamed", result["message"])
+
+    def test_a_new_account_gets_a_first_full_run_once(self):
+        acc = account(4, "New One")
+        self.after_scan(acc, [], seen=[1])
+        self.assertIn("unmapped", self.names())
+        titles = [c.kwargs.get("title") for c in self.plugin._notify.call_args_list]
+        self.assertIn("Clean Titles: new account: first full run done", titles)
+        self.calls.clear()
+        self.after_scan(acc, [])
+        self.assertNotIn("unmapped", self.names())
+
+    def test_accounts_there_before_the_upgrade_are_not_new(self):
+        acc = account(4)
+        self.after_scan(acc, [])  # no accounts_seen file yet: made from the current accounts
+        self.assertNotIn("unmapped", self.names())
+
+    def wait(self, running):
+        clock = [1000.0]
+        relation = mock.Mock()
+        relation.objects.filter.return_value.exists.return_value = False
+        models = mock.Mock(M3UMovieRelation=relation, M3USeriesRelation=relation)
+        self.plugin.state = mock.Mock(chain=None)
+        self.plugin.state.has.return_value = False
+        with mock.patch.dict("sys.modules", {"apps.vod.models": models, "apps.vod": mock.Mock(), "apps": mock.Mock()}), \
+                mock.patch.object(p, "_aware", lambda t: t), \
+                mock.patch.object(self.plugin, "_vod_scan_running", side_effect=running), \
+                mock.patch.object(p.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(p.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            ok = self.plugin._wait_for_vod_scan(account(1), 1000.0, mock.Mock())
+        return ok, clock[0] - 1000.0
+
+    def test_a_scan_seen_running_is_waited_for_past_an_hour(self):
+        calls = iter([True] * 600 + [False])
+        ok, waited = self.wait(lambda _i: next(calls))
+        self.assertTrue(ok)
+        self.assertGreater(waited, 3600)
+        self.assertLess(waited, p.Plugin.VOD_WAIT_SEEN_MAX)
+        ok, waited = self.wait(lambda _i: True)  # never ends: capped
+        self.assertGreaterEqual(waited, p.Plugin.VOD_WAIT_SEEN_MAX)
+
+    def test_a_scan_never_seen_still_goes_after_five_minutes(self):
+        ok, waited = self.wait(lambda _i: None)
+        self.assertTrue(ok)
+        self.assertLessEqual(waited, p.Plugin.VOD_WAIT_START + 10)
+
+    def test_manifest_buttons(self):
+        actions = {a["id"]: a for a in p._MANIFEST["actions"]}
+        self.assertEqual(p._MANIFEST["version"], "2.4")
+        self.assertTrue(actions["run_all"]["async"] and actions["run_all_preview"]["async"])
+        self.assertIn("DELETED", actions["run_all"]["confirm"]["message"])
+        self.assertNotIn("confirm", actions["run_all_preview"])
+        self.assertNotIn("both providers", json.dumps(p._MANIFEST))
+        self.assertIn("run_all", p.Plugin._BACKGROUND)
+        self.assertEqual(p.MARK, "imdb_titles")
+
+    def test_settings_page_layout(self):
+        # Dispatcharr 0.34 drops multi-selects and sections from manifest version 0.
+        self.assertEqual(p._MANIFEST["manifest_version"], 1)
+        fields = p._MANIFEST["fields"]
+        sections = {f["id"] for f in fields if f["type"] == "section"}
+        for f in fields:
+            if f["type"] != "section":
+                self.assertIn(f.get("section"), sections, f["id"])
+            self.assertLessEqual(len(f.get("help_text", "")), 100, f["id"])
+        actions = p._MANIFEST["actions"]
+        self.assertEqual([a["id"] for a in actions[:2]], ["run_all", "run_all_preview"])
+        for a in actions:
+            self.assertLessEqual(len(a["description"]), 100, a["id"])
+        confirmed = {a["id"] for a in actions if a.get("confirm", {}).get("required")}
+        self.assertEqual(confirmed, {"run_all", "unify_series", "language_remove",
+                                     "revert_unify", "revert_groups", "revert_all"})
+
+
+class ScanEndCheck(unittest.TestCase):
+    """The 2026-12-06 duplicate: one account's copy of a new show kept its own entry. That
+    account's VOD scan was taken as finished 8 s after it started (a scan stamps every title it
+    sees with its START time, and only the DVR worker's inspect reply came back), so its IDs were
+    found before the scan had even made the show; nothing joined it afterwards."""
+
+    def scan_check(self, lock_held, replies, queues):
+        redis = mock.Mock()
+        redis.exists.return_value = lock_held
+        redis.scan_iter.return_value = iter(["task_lock_refresh_vod_content_33"] if lock_held else [])
+        core = mock.Mock()
+        core.utils.RedisClient.get_client.return_value = redis
+        insp = mock.Mock()
+        insp.active_queues.return_value = queues
+        insp.active.return_value = replies
+        insp.reserved.return_value = replies
+        insp.scheduled.return_value = replies
+        celery = mock.Mock()
+        celery.celery.app.control.inspect.return_value = insp
+        modules = {"core": core, "core.utils": core.utils, "dispatcharr": celery, "dispatcharr.celery": celery.celery}
+        with mock.patch.dict("sys.modules", modules):
+            return p.Plugin()._vod_scan_running(33), p.Plugin()._vod_scan_running(None)
+
+    QUEUES = {"default@x": [{"name": "celery"}, {"name": "plugins"}], "dvr@x": [{"name": "dvr"}]}
+
+    def test_dispatcharrs_scan_lock_means_running(self):
+        self.assertEqual(self.scan_check(True, {"dvr@x": []}, self.QUEUES), (True, True))
+
+    def test_only_the_dvr_worker_answering_is_not_a_no(self):
+        self.assertEqual(self.scan_check(False, {"dvr@x": []}, {"dvr@x": [{"name": "dvr"}]}), (None, None))
+        self.assertEqual(self.scan_check(False, {"dvr@x": []}, self.QUEUES), (None, None))
+
+    def test_the_scan_worker_answering_without_the_scan_is_a_no(self):
+        self.assertEqual(self.scan_check(False, {"default@x": [], "dvr@x": []}, self.QUEUES), (False, False))
+        queued = {"default@x": [{"name": "apps.vod.tasks.refresh_vod_content", "args": "(33,)"}]}
+        self.assertEqual(self.scan_check(False, queued, self.QUEUES), (True, True))
+
+    def test_titles_touched_early_in_a_running_scan_do_not_end_the_wait(self):
+        relation = mock.Mock()
+        relation.objects.filter.return_value.exists.return_value = True  # stamped at the scan's start
+        models = mock.Mock(M3UMovieRelation=relation, M3USeriesRelation=relation)
+        plugin = p.Plugin()
+        plugin.state = mock.Mock(chain=None)
+        plugin.state.has.return_value = False
+        answers = iter([True, True, True, False])
+        sleeps = []
+        with mock.patch.dict("sys.modules", {"apps.vod.models": models, "apps.vod": mock.Mock(), "apps": mock.Mock()}), \
+                mock.patch.object(p, "_aware", lambda t: t), \
+                mock.patch.object(plugin, "_vod_scan_running", side_effect=lambda _i: next(answers)), \
+                mock.patch.object(p.time, "sleep", side_effect=sleeps.append):
+            self.assertTrue(plugin._wait_for_vod_scan(account(33), time.time(), mock.Mock()))
+        self.assertEqual(len(sleeps), 3)  # waited until the scan was really over
+
+    def test_a_found_id_joins_the_other_accounts_copy_renamed_or_not(self):
+        keep = types.SimpleNamespace(pk=501, tmdb_id="9001", language="", duration_secs=None,
+                                     name="EN - Series Title (ENG - ITA) (2026) (FR)")  # not renamed yet
+        row = types.SimpleNamespace(pk=502, tmdb_id=None, imdb_id=None, language="", duration_secs=None,
+                                    name="EN| Series Title", custom_properties={})
+        series = mock.Mock()
+        series.objects.filter.side_effect = lambda **kw: mock.Mock(
+            first=lambda: row, exclude=lambda **_k: mock.Mock(first=lambda: keep))
+        vm = mock.Mock(Series=series)
+        tasks = mock.Mock()
+        modules = {"apps": mock.Mock(), "apps.vod": mock.Mock(models=vm, tasks=tasks), "apps.vod.models": vm,
+                   "apps.vod.tasks": tasks}
+        st = {"joined": 0, "saved": 0, "skipped": 0}
+        with mock.patch.dict("sys.modules", modules):
+            p.Plugin()._save_found_id("series", 502, "9001", st)
+        tasks._absorb_language_row.assert_called_once()
+        self.assertIs(tasks._absorb_language_row.call_args.args[0], keep)
+        self.assertEqual(st["joined"], 1)
+
+    def test_its_search_name_and_cached_key_meet(self):
+        title, year = p.Plugin._search_name("EN| Series Title")
+        plugin = p.Plugin()
+        self.assertEqual(plugin._id_key("series", title, year or 2026), "series:seriestitle:2026")
+
+
+class UnmappedCategories(unittest.TestCase):
+    class QS:
+        def __init__(self, rows):  # rows: (id, account name, account id, category id)
+            self.rows = rows
+
+        def all(self):
+            return self
+
+        def filter(self, category_id__in=None, id__in=None, m3u_account_id__in=None):
+            r = self.rows
+            if category_id__in is not None:
+                r = [x for x in r if x[3] in category_id__in]
+            if id__in is not None:
+                r = [x for x in r if x[0] in id__in]
+            if m3u_account_id__in is not None:
+                r = [x for x in r if x[2] in m3u_account_id__in]
+            return UnmappedCategories.QS(r)
+
+        def values_list(self, *fields):
+            pick = {"id": 0, "m3u_account__name": 1, "category_id": 3}
+            return [tuple(x[pick[f]] for f in fields) for x in self.rows]
+
+    def test_counts_each_accounts_titles_in_categories_the_map_lacks(self):
+        cats = {"movie": [types.SimpleNamespace(id=1, name="NETFLIX MOVIES"), types.SimpleNamespace(id=2, name="[EN] KIDS"),
+                          types.SimpleNamespace(id=3, name="Uncategorized")], "series": []}
+        category = mock.Mock()
+        category.objects.filter.side_effect = lambda category_type: mock.Mock(
+            exclude=lambda id__in: [c for c in cats[category_type] if c.id not in id__in])
+        movie_rel = mock.Mock(objects=self.QS([(10, "A", 1, 2), (11, "A", 1, 9), (12, "B", 2, 9), (13, "B", 2, 1)]))
+        vm = mock.Mock(VODCategory=category, M3UMovieRelation=movie_rel, M3USeriesRelation=mock.Mock(objects=self.QS([])))
+        plugin = p.Plugin()
+        with tempfile.TemporaryDirectory() as folder:
+            plugin.state = temp_state(folder)
+            data = {"created": {"movie": {"Netflix Kids": 9}}, "orig": {"movie": {"11": 2, "12": 2, "13": 1}}, "used": {}}
+            modules = dict(fake_django(), **{"apps": mock.Mock(), "apps.vod": mock.Mock(models=vm), "apps.vod.models": vm})
+            with mock.patch.dict("sys.modules", modules), \
+                    mock.patch.object(plugin, "_category_map", return_value="[movies]\nNetflix = NETFLIX MOVIES*\n"), \
+                    mock.patch.object(plugin, "_groups_data", return_value=data):
+                result = plugin._unmapped_categories({"platform_order": ["Netflix"]})
+                self.assertEqual(result["unmapped"], 2)
+                with open(os.path.join(folder, p.Plugin.UNMAPPED_REPORT), encoding="utf-8") as f:
+                    self.assertEqual(f.read().splitlines(), ["A\tmovie\t[EN] KIDS\t2", "B\tmovie\t[EN] KIDS\t1"])
+                only_b = mock.Mock(id=2)
+                result = plugin._unmapped_categories({"platform_order": ["Netflix"]}, accounts=[only_b])
+                self.assertIn("By account: B 1", result["message"])
